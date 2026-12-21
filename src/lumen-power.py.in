@@ -114,6 +114,7 @@ class Power:
         self.cookie = 0
         self.idle = XIdle()
         self.suspended_at = 0
+        self.woke_at = 0
         self.low = 0
         self.blocker = None
         self.delay = None               # logind waits for us before sleeping while this is open
@@ -141,11 +142,15 @@ class Power:
 
     def tick(self):
         limit = minutes("inactivity-on-ac")
-        if limit and not self.inhibits and self.idle.seconds() >= limit * MINUTE:
+        awake = (GLib.get_monotonic_time() - self.woke_at) / 1000000     # X counts the idleness from before a sleep
+        if limit and not self.inhibits and min(self.idle.seconds(), awake) >= limit * MINUTE:
             if GLib.get_monotonic_time() - self.suspended_at > 30 * 1000000:
                 self.suspended_at = GLib.get_monotonic_time()
                 run(["systemctl", "suspend"])
         return True
+
+    def resumed(self):
+        self.woke_at = GLib.get_monotonic_time()
 
     # ---- org.freedesktop.ScreenSaver: a program that must keep the screen on
 
@@ -200,7 +205,8 @@ class Power:
 
     # ---- logind: the screen is locked before the computer sleeps, whoever asked for it
 
-    def watch_sleep(self):
+    def watch_sleep(self, resumed):
+        self.on_resume = resumed
         self.connection.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager",
                                          "PrepareForSleep", "/org/freedesktop/login1", None,
                                          Gio.DBusSignalFlags.NONE, self.prepare_for_sleep)
@@ -240,6 +246,7 @@ class Power:
             lock()
             self.release_timer = GLib.timeout_add(LOCK_MS, self.release_delay)
         else:
+            self.on_resume()
             self.take_delay()
 
     # ---- the battery
@@ -295,7 +302,7 @@ def main():
         holder = Power(system)
         power.blocker_holder = holder
         holder.hold_button()
-        holder.watch_sleep()
+        holder.watch_sleep(power.resumed)
         holder.watch_battery()
     except GLib.Error:
         pass

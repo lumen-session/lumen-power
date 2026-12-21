@@ -91,6 +91,7 @@ count() { grep -c "^$1" "$SLEEPLOG"; }
 counts() { [ "$(count "$1")" = "$2" ]; }
 settings 2 3 4 0 3
 lumen-power --daemon 2>"$WORK/err" &
+daemon=$!
 until_ eval 'q | grep -q "timeout: 20 "'; ok $? "the screen blanks after the minutes in the settings"
 NODPMS=0; q | grep -q 'does not have the DPMS' && NODPMS=1       # Xvfb has none
 if [ $NODPMS = 0 ]; then
@@ -159,6 +160,16 @@ sleep 4; counts 'released sleep' 0 && counts 'inhibit sleep delay' 0; ok $? "a s
 sleeping true
 until_ counts 'released sleep' 1; ok $? "which serves for the next"
 sleeping false
+# after resuming, the idleness from before the sleep is not counted again
+kill $daemon; wait $daemon 2>/dev/null
+: >"$CALLS"; : >"$SLEEPLOG"; settings 0 0 0 1 3          # suspend after 10 seconds
+lumen-power --daemon 2>>"$WORK/err" &       # a new one: nothing remembered of the last suspension
+until_ counts 'inhibit sleep delay' 1
+xdotool mousemove 7 7
+sleep 8; sleeping true; sleeping false
+sleep 5; ! grep -q suspend "$CALLS"; ok $? "it does not suspend again as soon as it resumes"
+for i in $(seq 100); do grep -q 'systemctl suspend' "$CALLS" && break; sleep 0.2; done
+grep -q 'systemctl suspend' "$CALLS"; ok $? "but does once idle for that long again"
 ! grep -E 'Traceback|Error' "$WORK/err"; ok $? "with nothing to complain about"
 echo "1..$n"
 [ "$fails" = 0 ]
