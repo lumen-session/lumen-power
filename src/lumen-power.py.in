@@ -2,7 +2,7 @@
 """lumen-power [--button | --daemon]: the power of Lumen's session, what XFCE's power manager did.
 
 --daemon (the default) keeps the screen black, the monitors asleep or off and the computer suspended after the
-minutes in Lumen's settings (the Power page), holds back the logind's own handling of the power button, answers for
+minutes in Lumen's settings (the Power page), locks the screen before the computer sleeps, holds back the logind's own handling of the power button, answers for
 org.freedesktop.ScreenSaver so that a video player or a browser can keep the screen on, and tells when the battery
 is low. --button does what the settings say for the power button, and is what its key runs. Needs Python's GObject
 introspection, GTK 3, libX11, libXss and xset."""
@@ -19,6 +19,7 @@ _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
 
 MINUTE = float(os.environ.get("LUMEN_POWER_MINUTE", "60"))      # seconds, shorter for the tests
 TICK = int(os.environ.get("LUMEN_POWER_TICK", "15"))
+LOCK_MS = 3000      # what the locker has before the computer sleeps; logind waits 5 s unless told otherwise
 BUTTON = {"1": ("systemctl", "suspend"), "2": ("systemctl", "hibernate"), "4": ("systemctl", "poweroff")}
 SS = """<node><interface name="org.freedesktop.ScreenSaver">
 <method name="Inhibit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="u" direction="out"/></method>
@@ -115,6 +116,10 @@ class Power:
         self.suspended_at = 0
         self.low = 0
         self.blocker = None
+        self.delay = None               # logind waits for us before sleeping while this is open
+        self.delay_asked = False
+        self.sleeping = False
+        self.release_timer = 0
 
     # ---- the screen and the suspending, from the settings
 
@@ -193,6 +198,50 @@ class Power:
         except GLib.Error:
             pass
 
+    # ---- logind: the screen is locked before the computer sleeps, whoever asked for it
+
+    def watch_sleep(self):
+        self.connection.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager",
+                                         "PrepareForSleep", "/org/freedesktop/login1", None,
+                                         Gio.DBusSignalFlags.NONE, self.prepare_for_sleep)
+        self.take_delay()
+
+    def take_delay(self):
+        if self.delay is None and not self.delay_asked:
+            self.delay_asked = True
+            self.connection.call_with_unix_fd_list(
+                "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+                GLib.Variant("(ssss)", ("sleep", "Lumen", "Lumen locks the screen before sleeping", "delay")),
+                GLib.VariantType("(h)"), Gio.DBusCallFlags.NONE, 5000, None, None, self.delay_taken)
+
+    def delay_taken(self, connection, result):
+        self.delay_asked = False
+        try:
+            reply, fds = connection.call_with_unix_fd_list_finish(result)
+        except GLib.Error:
+            return
+        self.delay = fds.steal_fds()[reply.unpack()[0]]
+        if self.sleeping:       # too late to delay this one
+            self.release_delay()
+
+    def release_delay(self):
+        self.release_timer = 0
+        if self.delay is not None:
+            os.close(self.delay)
+            self.delay = None
+        return False
+
+    def prepare_for_sleep(self, conn, sender, path, iface, signal, params, *_):
+        self.sleeping = params.unpack()[0]
+        if self.release_timer:
+            GLib.source_remove(self.release_timer)
+            self.release_timer = 0
+        if self.sleeping:
+            lock()
+            self.release_timer = GLib.timeout_add(LOCK_MS, self.release_delay)
+        else:
+            self.take_delay()
+
     # ---- the battery
 
     def watch_battery(self):
@@ -246,6 +295,7 @@ def main():
         holder = Power(system)
         power.blocker_holder = holder
         holder.hold_button()
+        holder.watch_sleep()
         holder.watch_battery()
     except GLib.Error:
         pass
