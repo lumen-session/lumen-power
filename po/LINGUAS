@@ -2,12 +2,12 @@ af
 ar
 be
 bg_BG
-bn_IN
 ca
 cs
 da
 de
-en@quot en@boldquot
+en@quot
+en@boldquot
 eo
 es
 et
@@ -31,7 +31,8 @@ pt_BR
 ro
 ru
 sk
-sr sr@latin
+sr
+sr@latin
 sv
 tr
 uk

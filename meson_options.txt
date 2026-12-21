@@ -1,0 +1,2 @@
+option('nls', type: 'boolean', value: true,
+       description: 'install translations')
