@@ -10,9 +10,12 @@ WORK=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
 export HOME=$WORK/home XDG_CONFIG_HOME=$WORK/home/.config DISPLAY=${DISP:-:94} NO_AT_BRIDGE=1
 export PATH=$WORK/bin:$PREFIX/bin:$PATH LUMEN_POWER_MINUTE=10 LUMEN_POWER_TICK=1 CALLS=$WORK/calls
-export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent      # not the machine's logind
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=$WORK/system-bus SLEEPLOG=$WORK/sleeplog      # not the machine's logind
 mkdir -p "$HOME/.config/lumen" "$WORK/bin"
 printf '#!/bin/sh\necho "systemctl $*" >>"$CALLS"\n' >"$WORK/bin/systemctl"; chmod +x "$WORK/bin/systemctl"
+for c in dm-tool loginctl; do       # the lockers: nothing here may lock the machine
+    printf '#!/bin/sh\necho "%s $*" >>"$SLEEPLOG"\n' "$c" >"$WORK/bin/$c"; chmod +x "$WORK/bin/$c"
+done
 n=0 fails=0
 ok() { n=$((n + 1)); if [ "$1" = 0 ]; then echo "ok $n - $2"; else fails=$((fails + 1)); echo "not ok $n - $2"; fi; }
 until_() { local i; for i in $(seq 100); do "$@" && return 0; sleep 0.1; done; return 1; }
@@ -25,8 +28,70 @@ settings() {   # settings blank sleep off inactivity button
         "$1" "$2" "$3" "$4" "$5" >"$SETTINGS.new"; mv "$SETTINGS.new" "$SETTINGS"
 }
 q() { xset q | tr -s ' ' | tr '\n' ' '; }
+
+# a logind of our own on a system bus of our own: it notes the inhibitors taken and let go
+cat >"$WORK/bus.conf" <<EOF
+<busconfig><type>system</type><listen>$DBUS_SYSTEM_BUS_ADDRESS</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow user="*"/><allow own="*"/><allow send_destination="*"/><allow eavesdrop="true"/></policy>
+</busconfig>
+EOF
+dbus-daemon --config-file="$WORK/bus.conf" --nofork >/dev/null 2>&1 &
+until_ test -S "$WORK/system-bus"
+cat >"$WORK/logind.py" <<'EOF'
+import os
+from gi.repository import Gio, GLib
+
+XML = """<node><interface name="org.freedesktop.login1.Manager">
+<method name="Inhibit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
+<arg type="s" direction="in"/><arg type="h" direction="out"/></method>
+<method name="TestSleep"><arg type="b" direction="in"/></method>
+<signal name="PrepareForSleep"><arg type="b"/></signal></interface></node>"""
+
+
+def note(line):
+    with open(os.environ["SLEEPLOG"], "a") as f:
+        f.write(line + "\n")
+
+
+def released(fd, condition, what):
+    note("released " + what)
+    os.close(fd)
+    return False
+
+
+def method(conn, sender, path, iface, name, params, invocation):
+    args = params.unpack()
+    if name == "TestSleep":
+        conn.emit_signal(None, path, iface, "PrepareForSleep", GLib.Variant("(b)", args))
+        invocation.return_value(None)
+        return
+    what, mode = args[0], args[3]
+    r, w = os.pipe()
+    note("inhibit %s %s" % (what, mode))
+    GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, r, GLib.IOCondition.HUP, released, what)
+    fds = Gio.UnixFDList.new()
+    fds.append(w)
+    os.close(w)
+    invocation.return_value_with_unix_fd_list(GLib.Variant("(h)", (0,)), fds)
+
+
+c = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+c.register_object("/org/freedesktop/login1", Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], method, None, None)
+Gio.bus_own_name_on_connection(c, "org.freedesktop.login1", Gio.BusNameOwnerFlags.NONE,
+                               lambda *a: note("logind ready"), None)
+GLib.MainLoop().run()
+EOF
+python3 -B "$WORK/logind.py" &
+until_ grep -qs 'logind ready' "$SLEEPLOG"
+sleeping() {    # sleeping true|false: what logind says before and after it sleeps
+    gdbus call --system -d org.freedesktop.login1 -o /org/freedesktop/login1 \
+        -m org.freedesktop.login1.Manager.TestSleep "$1" >/dev/null
+}
+count() { grep -c "^$1" "$SLEEPLOG"; }
+counts() { [ "$(count "$1")" = "$2" ]; }
 settings 2 3 4 0 3
 lumen-power --daemon 2>"$WORK/err" &
+daemon=$!
 until_ eval 'q | grep -q "timeout: 20 "'; ok $? "the screen blanks after the minutes in the settings"
 NODPMS=0; q | grep -q 'does not have the DPMS' && NODPMS=1       # Xvfb has none
 if [ $NODPMS = 0 ]; then
@@ -71,14 +136,51 @@ sleep 5; ! grep -q suspend "$CALLS"; ok $? "it does not suspend before"
 for i in $(seq 100); do grep -q 'systemctl suspend' "$CALLS" && break; sleep 0.2; done
 grep -q 'systemctl suspend' "$CALLS"; ok $? "the computer suspends when idle for as long as the settings say"
 : >"$CALLS"; settings 0 0 0 0 3; lumen-power --button 2>/dev/null &
+button=$!
 sleep 1.5; ! grep -q . "$CALLS"; ok $? "the button asks, when it is set to ask"
 xdotool search --onlyvisible --name '^Power$|^Energía$' >/dev/null; ok $? "with a window"
-kill %2 2>/dev/null
+kill $button 2>/dev/null
 for pair in "4 poweroff" "1 suspend" "2 hibernate"; do
     : >"$CALLS"; settings 0 0 0 0 "${pair% *}"; lumen-power --button
     until_ grep -q "systemctl ${pair#* }" "$CALLS"; ok $? "the button's action ${pair% *} runs ${pair#* }"
 done
 : >"$CALLS"; settings 0 0 0 0 0; lumen-power --button; sleep 0.5; ! grep -q . "$CALLS"; ok $? "and 0 does nothing"
+# the screen is locked before the computer sleeps, whoever asked for it
+until_ counts 'inhibit sleep delay' 1; ok $? "it asks logind to wait before sleeping"
+: >"$SLEEPLOG"
+sleeping true
+until_ grep -q '^dm-tool lock' "$SLEEPLOG"; ok $? "and locks the screen when logind is about to sleep"
+sleep 0.5; counts 'released sleep' 0; ok $? "giving the locker a moment"
+until_ counts 'released sleep' 1; ok $? "then lets logind go on"
+sleeping false
+until_ counts 'inhibit sleep delay' 1; ok $? "and asks it to wait again after resuming"
+: >"$SLEEPLOG"
+sleeping true; sleeping false       # a suspension that does not happen
+sleep 4; counts 'released sleep' 0 && counts 'inhibit sleep delay' 0; ok $? "a sleep called off keeps the one it had"
+sleeping true
+until_ counts 'released sleep' 1; ok $? "which serves for the next"
+sleeping false
+# with xss-lock in the session, the locking is asked of it: dm-tool would be a second lock, and a second password
+cp "$(command -v sleep)" "$WORK/bin/xss-lock"; "$WORK/bin/xss-lock" 60 &
+locker=$!
+kill $daemon; wait $daemon 2>/dev/null; : >"$SLEEPLOG"
+lumen-power --daemon 2>>"$WORK/err" &
+daemon=$!
+until_ counts 'inhibit sleep delay' 1
+sleeping true
+until_ grep -q '^loginctl lock-session' "$SLEEPLOG"; ok $? "with xss-lock running, it locks through it"
+! grep -q '^dm-tool' "$SLEEPLOG"; ok $? "and only through it"
+sleeping false; kill $locker
+# after resuming, the idleness from before the sleep is not counted again
+kill $daemon; wait $daemon 2>/dev/null
+: >"$CALLS"; : >"$SLEEPLOG"; settings 0 0 0 1 3          # suspend after 10 seconds
+lumen-power --daemon 2>>"$WORK/err" &       # a new one: nothing remembered of the last suspension
+until_ counts 'inhibit sleep delay' 1
+xdotool mousemove 7 7
+sleep 8; sleeping true; sleeping false
+sleep 5; ! grep -q suspend "$CALLS"; ok $? "it does not suspend again as soon as it resumes"
+for i in $(seq 100); do grep -q 'systemctl suspend' "$CALLS" && break; sleep 0.2; done
+grep -q 'systemctl suspend' "$CALLS"; ok $? "but does once idle for that long again"
 ! grep -E 'Traceback|Error' "$WORK/err"; ok $? "with nothing to complain about"
 echo "1..$n"
 [ "$fails" = 0 ]
