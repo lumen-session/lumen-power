@@ -82,6 +82,11 @@ def ask():
                (_("Log out"), ["lumen-wm", "--exit"]), (_("Cancel"), None))
     for i, (text, _cmd) in enumerate(choices):
         d.add_button(text, i)
+    # Enter, pressed without reading, chooses Cancel: not the first button, which shuts down
+    cancel = d.get_widget_for_response(len(choices) - 1)
+    cancel.set_can_default(True)
+    cancel.grab_default()
+    cancel.grab_focus()
     d.show_all()
     answer = d.run()
     d.destroy()

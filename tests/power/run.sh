@@ -139,6 +139,15 @@ grep -q 'systemctl suspend' "$CALLS"; ok $? "the computer suspends when idle for
 button=$!
 sleep 1.5; ! grep -q . "$CALLS"; ok $? "the button asks, when it is set to ask"
 xdotool search --onlyvisible --name '^Power$|^Energía$' >/dev/null; ok $? "with a window"
+kill $button 2>/dev/null; wait $button 2>/dev/null
+# Enter on the question, pressed without reading it, must not turn anything off
+: >"$CALLS"; lumen-power --button 2>>"$WORK/err" &
+button=$!
+until_ eval 'xdotool search --onlyvisible --name "^Power$|^Energía$" >/dev/null'
+sleep 0.5
+xdotool search --onlyvisible --name '^Power$|^Energía$' windowfocus --sync; xdotool key Return
+until_ eval '! kill -0 $button 2>/dev/null'; ok $? "Enter on the question closes it"
+sleep 0.5; ! grep -q . "$CALLS"; ok $? "and does nothing to the computer"
 kill $button 2>/dev/null
 for pair in "4 poweroff" "1 suspend" "2 hibernate"; do
     : >"$CALLS"; settings 0 0 0 0 "${pair% *}"; lumen-power --button
