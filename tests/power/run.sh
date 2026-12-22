@@ -160,6 +160,17 @@ sleep 4; counts 'released sleep' 0 && counts 'inhibit sleep delay' 0; ok $? "a s
 sleeping true
 until_ counts 'released sleep' 1; ok $? "which serves for the next"
 sleeping false
+# with xss-lock in the session, the locking is asked of it: dm-tool would be a second lock, and a second password
+cp "$(command -v sleep)" "$WORK/bin/xss-lock"; "$WORK/bin/xss-lock" 60 &
+locker=$!
+kill $daemon; wait $daemon 2>/dev/null; : >"$SLEEPLOG"
+lumen-power --daemon 2>>"$WORK/err" &
+daemon=$!
+until_ counts 'inhibit sleep delay' 1
+sleeping true
+until_ grep -q '^loginctl lock-session' "$SLEEPLOG"; ok $? "with xss-lock running, it locks through it"
+! grep -q '^dm-tool' "$SLEEPLOG"; ok $? "and only through it"
+sleeping false; kill $locker
 # after resuming, the idleness from before the sleep is not counted again
 kill $daemon; wait $daemon 2>/dev/null
 : >"$CALLS"; : >"$SLEEPLOG"; settings 0 0 0 1 3          # suspend after 10 seconds

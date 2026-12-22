@@ -44,8 +44,19 @@ def run(cmd):
         pass
 
 
+def xss_lock_runs():
+    """Whether an xss-lock of this user waits to lock: it answers logind."""
+    try:
+        return subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), "xss-lock"],
+                              stdout=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
 def lock():
-    for cmd in (["dm-tool", "lock"], ["loginctl", "lock-session"]):
+    # with xss-lock, ask logind, which it listens to: dm-tool too would lock twice, and ask the password twice
+    cmds = (["loginctl", "lock-session"],) if xss_lock_runs() else (["dm-tool", "lock"], ["loginctl", "lock-session"])
+    for cmd in cmds:
         if shutil.which(cmd[0]):
             run(cmd)
             return
