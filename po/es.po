@@ -61,3 +61,37 @@ msgstr "Batería baja"
 
 msgid "%d%% left"
 msgstr "Queda un %d%%"
+
+msgid "Shutting down…"
+msgstr "Apagando…"
+
+msgid "Could not shut down"
+msgstr "No se pudo apagar"
+
+msgid "Restarting…"
+msgstr "Reiniciando…"
+
+msgid "Could not restart"
+msgstr "No se pudo reiniciar"
+
+msgid "Suspending…"
+msgstr "Suspendiendo…"
+
+msgid "Could not suspend"
+msgstr "No se pudo suspender"
+
+msgid "Hibernating…"
+msgstr "Hibernando…"
+
+msgid "Could not hibernate"
+msgstr "No se pudo hibernar"
+
+msgid "Logging out…"
+msgstr "Cerrando la sesión…"
+
+msgid "Could not log out"
+msgstr "No se pudo cerrar la sesión"
+
+#, python-format
+msgid "%s ended with %d"
+msgstr "%s terminó con %d"
