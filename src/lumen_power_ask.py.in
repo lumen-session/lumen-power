@@ -1,0 +1,143 @@
+"""lumen-power's question, what the computer should do, and how that goes: the window stays, with a spinner, until the
+computer does it, or says why it does not. A module of its own as GTK connects to a display, that the daemon may not
+have."""
+import gettext, subprocess
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, Gtk
+
+from lumen_busy import Spin, apart, pressed
+
+_ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
+
+CHOICES = (("poweroff", _("Shut down"), _("Shutting down…"), _("Could not shut down")),
+           ("reboot", _("Restart"), _("Restarting…"), _("Could not restart")),
+           ("suspend", _("Suspend"), _("Suspending…"), _("Could not suspend")),
+           ("hibernate", _("Hibernate"), _("Hibernating…"), _("Could not hibernate")),
+           ("logout", _("Log out"), _("Logging out…"), _("Could not log out")))
+SLEEPS = ("suspend", "hibernate")
+SLEEP_MS = 2000     # what logind has to say that the computer goes to sleep, once the command is done
+
+
+def execute(cmd):
+    """Runs it to its end. Returns why it failed, or nothing."""
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           start_new_session=True)
+    except OSError as e:
+        return "%s: %s" % (cmd[0], e.strerror)
+    if r.returncode:
+        return r.stderr.decode(errors="replace").strip()[-400:] or _("%s ended with %d") % (cmd[0], r.returncode)
+    return ""
+
+
+class Ask(Gtk.Dialog):
+    def __init__(self, commands):
+        super().__init__(title=_("Power"))
+        self.commands = commands
+        self.spin = None            # while it does what was chosen
+        self.running = False        # its command
+        self.asleep = self.woke = False
+        self.set_keep_above(True)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.get_style_context().add_class("power")
+        css = Gtk.CssProvider()
+        # a button that can't be pressed is dim; its spinner must not be
+        css.load_from_data((".power button spinner { color: @theme_fg_color; }" + pressed(".power")).encode())
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        box = self.get_content_area()
+        box.set_border_width(16)
+        box.set_spacing(6)
+        self.text = Gtk.Label(label=_("What should the computer do?"))
+        self.why = Gtk.Label(wrap=True, max_width_chars=60, selectable=True, can_focus=False, no_show_all=True)
+        box.add(self.text)
+        box.add(self.why)
+        self.buttons = [self.add_button(c[1], i) for i, c in enumerate(CHOICES)]
+        # Enter, pressed without reading, chooses Cancel: not the first button, which shuts down
+        self.cancel = self.add_button(_("Cancel"), Gtk.ResponseType.CANCEL)
+        self.cancel.set_can_default(True)
+        self.cancel.grab_default()
+        self.cancel.grab_focus()
+        self.connect("response", self.chosen)
+        self.connect("delete-event", lambda *__: True)      # chosen() sees to it
+        self.show_all()
+
+    def chosen(self, _dialog, answer):
+        if 0 <= answer < len(CHOICES):
+            if not self.spin:
+                self.do(answer)
+        elif self.running:          # closed meanwhile: it comes back if that fails
+            self.hide()
+        else:
+            Gtk.main_quit()
+
+    def do(self, n):
+        self.action, __, doing, self.failure = CHOICES[n]
+        self.asleep = self.woke = False
+        __, size = self.buttons[n].get_preferred_size()
+        self.spin, self.running = Spin(self.buttons[n], 0), True
+        # what it asked for, not what it was given: the box adds its padding to that again, and the window would grow
+        self.buttons[n].set_size_request(size.width, size.height)
+        for b in self.buttons + [self.cancel]:
+            b.set_sensitive(False)
+        self.text.set_text(doing)
+        self.why.hide()
+        self.set_keep_above(False)      # a password may be asked for
+        if self.action in SLEEPS:
+            self.watch_sleep()
+        cmd = self.commands[self.action]
+        apart(lambda: execute(cmd), self.done)
+
+    def done(self, why, error):
+        self.running = False
+        if why or error:
+            self.failed(why or str(error))
+        elif not self.get_visible() or self.woke:
+            Gtk.main_quit()
+        elif self.action in SLEEPS:     # else it stays until the session ends
+            GLib.timeout_add(SLEEP_MS, self.awake)
+
+    def awake(self):
+        """Closes, unless the computer is going to sleep: then sleeps() does, once it is back."""
+        if not self.asleep:
+            Gtk.main_quit()
+        return False
+
+    def failed(self, why):
+        for b in self.buttons + [self.cancel]:
+            b.set_sensitive(True)
+        self.spin.stop()
+        self.spin = None
+        self.text.set_text(self.failure)
+        self.why.set_text(why)
+        self.why.show()
+        self.cancel.grab_focus()
+        self.set_keep_above(True)
+        self.present()
+
+    def watch_sleep(self):
+        """logind says when the computer goes to sleep, and when it is back."""
+        try:
+            self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error:
+            return
+        self.system.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep",
+                                     "/org/freedesktop/login1", None, Gio.DBusSignalFlags.NONE, self.sleeps)
+
+    def sleeps(self, _conn, _sender, _path, _iface, _signal, params, *__):
+        self.asleep = params.unpack()[0]
+        self.woke = not self.asleep
+        if self.woke and not self.running and self.spin:
+            Gtk.main_quit()
+
+
+def ask(commands, action=None):
+    """Asks, or does action at once. Returns whether it could: not without a display."""
+    if not Gtk.init_check([])[0]:
+        return False
+    dialog = Ask(commands)
+    if action:
+        dialog.do([c[0] for c in CHOICES].index(action))
+    Gtk.main()
+    return True

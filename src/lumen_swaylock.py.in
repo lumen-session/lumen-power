@@ -1,0 +1,86 @@
+"""The lock of a Wayland session: swaylock, watched. lock() starts it, once however many ask. The compositor keeps the
+session covered if swaylock dies without unlocking, and then only another one can open it, so a small process of its
+own, this file run as a program, stays with it and starts it again. It does not end with lumen-power."""
+import fcntl, os, shutil, subprocess, sys, time
+
+COMMAND = ["swaylock", "-c", "1b1e24"]     # not -f: its parent could not tell how it ends
+TRIES = 5           # that fail in a row; after them another lock() starts over
+REFUSED = 2         # how it ends when another locker has the session
+HEALTHY = 60        # seconds: one that lasted this long did not fail to start
+
+
+def path():
+    name = os.path.basename(os.environ.get("WAYLAND_DISPLAY", ""))
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()), "lumen-lock-" + name)
+
+
+def elsewhere(pid):
+    """Whether a process is known to be in another session of this user."""
+    try:
+        with open("/proc/%s/environ" % pid, "rb") as f:
+            env = f.read().split(b"\0")
+    except OSError:
+        return False
+    here = os.environ.get("WAYLAND_DISPLAY", "").encode()
+    return bool(env[0]) and b"WAYLAND_DISPLAY=" + here not in env
+
+
+def runs():
+    """Whether a swaylock that was started some other way locks this session."""
+    try:
+        out = subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), "swaylock"], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    return any(not elsewhere(pid) for pid in out.split())
+
+
+def lock():
+    if not shutil.which(COMMAND[0]):
+        print("lumen-power: there is no swaylock, the screen is not locked", file=sys.stderr, flush=True)
+        return
+    # whoever has the file has the lock, from here until swaylock unlocks: asked again meanwhile, nothing is done
+    try:
+        fd = os.open(path(), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except OSError:
+        fd = None           # better twice than not at all
+    try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not runs():
+            subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__)], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, start_new_session=True, pass_fds=() if fd is None else (fd,))
+    except BlockingIOError:
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def guard():
+    failed = 0
+    while True:
+        started = time.monotonic()
+        try:
+            status = subprocess.call(COMMAND)
+        except OSError:
+            status = 127
+        if status == 0:         # unlocked
+            return 0
+        if not os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), os.environ["WAYLAND_DISPLAY"])):
+            return 0            # the session is over
+        # not locked again once the other unlocks. Only then: after one that died, its own child that checks the
+        # password may still be there
+        if status == REFUSED and runs():
+            return 0
+        failed = 1 if time.monotonic() - started > HEALTHY else failed + 1
+        if failed > TRIES:
+            print("lumen-power: swaylock failed %d times in a row (last with %d), giving up" % (failed, status),
+                  file=sys.stderr)
+            return 1
+        print("lumen-power: swaylock ended with %d without unlocking, starting it again" % status, file=sys.stderr,
+              flush=True)
+        time.sleep(2 ** failed / 8)
+
+
+if __name__ == "__main__":
+    sys.exit(guard())

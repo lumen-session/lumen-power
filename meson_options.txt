@@ -1,2 +1,3 @@
 option('nls', type: 'boolean', value: true,
        description: 'install translations')
+option('wayland', type: 'feature', value: 'auto', description: 'blanking, locking and turning monitors off when idle in a Wayland session (lumen-idle)')
