@@ -9,4 +9,5 @@ cd "$HERE/.."
 fail=0
 t() { echo "== $*"; timeout 900 "$@" || { echo "FAILED: $*"; fail=1; }; }
 t tests/power/run.sh "$PREFIX"
+t tests/power/wayland.sh "$PREFIX"
 exit $fail
