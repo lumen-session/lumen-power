@@ -1,0 +1,95 @@
+"""lumen-power's X11 session: the X server blanks the screen and turns the monitors off by itself, told with xset, and
+counts the idleness (the screensaver extension). Locking is xss-lock's when it runs. lumen_power_wayland has the same."""
+import ctypes, ctypes.util, os, shutil, subprocess
+
+# xss-lock hears logind's Lock signal itself
+HEARS_LOCK = False
+
+
+def ready():
+    return bool(os.environ.get("DISPLAY"))
+
+
+def run(cmd):
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def xss_lock_runs():
+    """Whether an xss-lock of this user waits to lock: it answers logind."""
+    try:
+        return subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), "xss-lock"],
+                              stdout=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+def lock():
+    # with xss-lock, ask logind, which it listens to: dm-tool too would lock twice, and ask the password twice
+    cmds = (["loginctl", "lock-session"],) if xss_lock_runs() else (["dm-tool", "lock"], ["loginctl", "lock-session"])
+    for cmd in cmds:
+        if shutil.which(cmd[0]):
+            run(cmd)
+            return
+
+
+class XIdle:
+    """Seconds since the user last touched anything, through the screensaver extension."""
+    class Info(ctypes.Structure):
+        _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
+                    ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("mask", ctypes.c_ulong)]
+
+    def __init__(self):
+        self.ok = False
+        x11, xss = ctypes.util.find_library("X11"), ctypes.util.find_library("Xss")
+        if not x11 or not xss:
+            return
+        self.x, self.xss = ctypes.CDLL(x11), ctypes.CDLL(xss)
+        self.x.XOpenDisplay.restype = ctypes.c_void_p
+        self.x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+        self.dpy = self.x.XOpenDisplay(None)
+        if self.dpy:
+            self.root = self.x.XDefaultRootWindow(self.dpy)
+            self.ok = True
+
+    def seconds(self):
+        info = self.Info()
+        if not self.ok or not self.xss.XScreenSaverQueryInfo(self.dpy, self.root, ctypes.byref(info)):
+            return 0
+        return info.idle / 1000.0
+
+
+class Screen:
+    def __init__(self, leave):
+        # GTK's connection ends the daemon with the X server, so leave() is not needed
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+        Gtk.init([])
+        self.idle = XIdle()
+
+    def times(self, blank, sleep, off, _suspend):
+        """The seconds after which it does each thing; 0 for never."""
+        subprocess.run(["xset", "s", str(int(blank)), str(int(blank))] if blank else ["xset", "s", "off"],
+                       capture_output=True)
+        if sleep or off:
+            standby, final = int(sleep), int(off)
+            subprocess.run(["xset", "dpms", str(standby), str(standby), str(final)], capture_output=True)
+            subprocess.run(["xset", "+dpms"], capture_output=True)
+        else:
+            subprocess.run(["xset", "-dpms"], capture_output=True)
+
+    def keep_on(self):
+        subprocess.run(["xset", "s", "off"], capture_output=True)
+        subprocess.run(["xset", "-dpms"], capture_output=True)
+
+    def idle_seconds(self):
+        return self.idle.seconds()
+
+    def resumed(self):
+        """The computer slept; X sees to its screen."""

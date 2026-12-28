@@ -1,0 +1,149 @@
+"""lumen-power's Wayland session: the compositor only tells when nobody was there for a time, so what the X server does
+by itself is done here: the black screen, the lock with it, and turning the monitors off. lumen-idle, a program of its
+own, speaks with the compositor. lumen_power_x11 has the same functions.
+
+Waking does not depend on this: the compositor turns the monitors on when somebody touches something."""
+import os, subprocess, sys
+
+from gi.repository import GLib
+
+from lumen_swaylock import lock
+
+HELPER = "@libexecdir@/lumen-idle"
+GONE, NO_IDLE = 3, 4        # how it ends: there is no compositor, or one that can't tell the idleness
+MOST_GONE = 3               # times in a row without a compositor: the session is over
+SLOWEST = 30                # seconds between tries to start it again, at most
+
+# nothing else does when logind asks for it (loginctl lock-session)
+HEARS_LOCK = True
+
+
+def ready():
+    return bool(os.environ.get("WAYLAND_DISPLAY"))
+
+
+def say(text):
+    print("lumen-power: " + text, file=sys.stderr, flush=True)
+
+
+def now():
+    return GLib.get_monotonic_time() / 1000000
+
+
+class Screen:
+    def __init__(self, leave):
+        self.leave = leave
+        self.helper = None
+        self.blank = self.dark = self.suspend = 0       # milliseconds; 0: never
+        self.since = {}         # milliseconds -> when nobody had been there for that long
+        self.id = 0             # of the last watch: what is still told of the ones before is not for now
+        self.failures = self.gone = 0
+        self.start()
+
+    # ---- the helper
+
+    def start(self):
+        self.started = now()
+        try:
+            self.helper = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        except OSError as e:
+            say("%s: %s; the screen stays on, and is not locked by itself" % (HELPER, e.strerror))
+            return False
+        self.text = b""
+        os.set_blocking(self.helper.stdout.fileno(), False)
+        GLib.io_add_watch(self.helper.stdout.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, self.heard)
+        self.watch()
+        return False
+
+    def send(self, line):
+        if self.helper:
+            try:
+                self.helper.stdin.write(line.encode() + b"\n")
+                self.helper.stdin.flush()
+            except OSError:     # it died: heard() sees to it
+                pass
+
+    def heard(self, fd, _condition):
+        try:
+            data = os.read(fd, 4096)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.ended()
+            return False
+        *lines, self.text = (self.text + data).split(b"\n")
+        for line in lines:
+            what, *rest = line.decode().split()
+            if what == "ready":
+                self.gone = 0
+            elif rest and rest[0] == str(self.id):
+                if what == "idle":
+                    self.nobody(int(rest[1]))
+                else:
+                    self.since.pop(int(rest[1]), None)
+        return True
+
+    def ended(self):
+        helper, self.helper = self.helper, None
+        for pipe in (helper.stdin, helper.stdout):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        status = helper.wait()
+        self.since.clear()      # the black went with it
+        if status == NO_IDLE:
+            say("this compositor can't tell when nobody is there; the screen stays on")
+            return
+        self.gone = self.gone + 1 if status == GONE else 0
+        if self.gone >= MOST_GONE:
+            self.leave()
+            return
+        self.failures = 0 if now() - self.started > 60 else self.failures + 1
+        delay = min(2 ** min(self.failures, 10) / 4, SLOWEST)
+        say("lumen-idle ended with %d, starting it again in %g s" % (status, delay))
+        GLib.timeout_add(int(delay * 1000), self.start)
+
+    # ---- what the settings ask for
+
+    def times(self, blank, sleep, off, suspend):
+        """The seconds after which it does each thing; 0 for never. A monitor that sleeps and one that is off are the
+        same here: off."""
+        dark = min((t for t in (sleep, off) if t), default=0)
+        want = tuple(int(t * 1000) for t in (blank, dark, suspend))
+        # asking again would start the time again
+        if want != (self.blank, self.dark, self.suspend):
+            self.blank, self.dark, self.suspend = want
+            self.watch()
+
+    def keep_on(self):
+        self.times(0, 0, 0, 0)
+
+    def watch(self):
+        """Starts the times. This also ends the black, and turns the monitors on if they were off for this."""
+        self.since.clear()
+        self.id += 1
+        self.send(" ".join(["watch", str(self.id)] +
+                           [str(t) for t in sorted({self.blank, self.dark, self.suspend} - {0})]))
+
+    def nobody(self, ms):
+        """Nobody has been there for that long. lumen-idle undoes these itself when somebody is."""
+        self.since[ms] = now()
+        if ms == self.blank:
+            self.send("blank")
+        if ms in (self.blank, self.dark):       # X's screen saver starts, and xss-lock locks, for either
+            lock()
+        if ms == self.dark:
+            self.send("dark")
+
+    def idle_seconds(self):
+        """How long nobody has been there, once that is long enough to suspend; 0 before."""
+        since = self.since.get(self.suspend)
+        return self.suspend / 1000 + now() - since if since is not None else 0
+
+    def resumed(self):
+        """The computer slept, and somebody woke it: the times start again, even if that was not with a key."""
+        self.watch()

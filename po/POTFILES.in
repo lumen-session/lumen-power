@@ -1,2 +1,3 @@
 # List of source files containing translatable strings.
 src/lumen-power.py.in
+src/lumen_power_ask.py.in

@@ -6,13 +6,19 @@
 set -u
 PREFIX=${1:-/usr/local}
 if [ -z "${POWER_TEST_BUS:-}" ]; then POWER_TEST_BUS=1 exec dbus-run-session -- "$0" "$@"; fi
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 1
 trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
 export HOME=$WORK/home XDG_CONFIG_HOME=$WORK/home/.config DISPLAY=${DISP:-:94} NO_AT_BRIDGE=1
 export PATH=$WORK/bin:$PREFIX/bin:$PATH LUMEN_POWER_MINUTE=10 LUMEN_POWER_TICK=1 CALLS=$WORK/calls
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=$WORK/system-bus SLEEPLOG=$WORK/sleeplog      # not the machine's logind
+unset WAYLAND_DISPLAY LUMEN_BACKEND       # an X11 session, whatever these run in
 mkdir -p "$HOME/.config/lumen" "$WORK/bin"
-printf '#!/bin/sh\necho "systemctl $*" >>"$CALLS"\n' >"$WORK/bin/systemctl"; chmod +x "$WORK/bin/systemctl"
+for c in systemctl lumen-wm; do      # with a file "slow" they take their time, with one "broken" they fail
+    printf '#!/bin/sh\necho "%s $*" >>"$CALLS"\nwhile [ -e "%s/slow" ]; do sleep 0.05; done
+[ ! -e "%s/broken" ] || { echo "Not today" >&2; exit 1; }\n' "$c" "$WORK" "$WORK" >"$WORK/bin/$c"
+    chmod +x "$WORK/bin/$c"
+    [ "$(command -v $c)" = "$WORK/bin/$c" ] || exit 1        # never the machine's
+done
 for c in dm-tool loginctl; do       # the lockers: nothing here may lock the machine
     printf '#!/bin/sh\necho "%s $*" >>"$SLEEPLOG"\n' "$c" >"$WORK/bin/$c"; chmod +x "$WORK/bin/$c"
 done
@@ -149,10 +155,50 @@ xdotool search --onlyvisible --name '^Power$|^Energía$' windowfocus --sync; xdo
 until_ eval '! kill -0 $button 2>/dev/null'; ok $? "Enter on the question closes it"
 sleep 0.5; ! grep -q . "$CALLS"; ok $? "and does nothing to the computer"
 kill $button 2>/dev/null
+asks() { xdotool search --onlyvisible --name '^Power$|^Energía$' >/dev/null 2>&1; }
+gone() { ! asks; }
+leaves() { until_ eval '! kill -0 $button 2>/dev/null'; }
+IMPORT=1; command -v import >/dev/null || IMPORT=0
+colours() { [ $IMPORT = 0 ] || import -silent -window "$(xdotool search --onlyvisible --name '^Power$|^Energía$' | head -1)" "ppm:$WORK/shot-$1"; }
 for pair in "4 poweroff" "1 suspend" "2 hibernate"; do
-    : >"$CALLS"; settings 0 0 0 0 "${pair% *}"; lumen-power --button
+    : >"$CALLS"; settings 0 0 0 0 "${pair% *}"; lumen-power --button 2>>"$WORK/err" & button=$!
     until_ grep -q "systemctl ${pair#* }" "$CALLS"; ok $? "the button's action ${pair% *} runs ${pair#* }"
+    if [ "${pair% *}" = 4 ]; then
+        until_ asks; sleep 2.5; asks; ok $? "and says so until the computer is off"
+        kill $button; wait $button 2>/dev/null
+    else leaves; ok $? "and leaves when it does not come to sleep"; fi
 done
+# what was chosen in the question: the window stays, and says how it goes
+: >"$CALLS"; touch "$WORK/slow"; settings 0 0 0 0 3; lumen-power --button 2>>"$WORK/err" & button=$!
+size() { xdotool search --onlyvisible --name '^Power$|^Energía$' getwindowgeometry | grep Geometry; }
+until_ asks; sleep 0.5; before=$(size)
+xdotool search --onlyvisible --name '^Power$|^Energía$' windowfocus --sync
+for i in 1 2 3 4 5; do xdotool key shift+Tab; done; sleep 0.3; xdotool key space       # from Cancel to Shut down
+until_ grep -q 'systemctl poweroff' "$CALLS"; ok $? "Shut down in the question does so"
+sleep 1; asks; ok $? "and the window stays meanwhile"
+[ "$(size)" = "$before" ]; ok $? "of the same size"
+colours 1; sleep 0.25; colours 2; [ $IMPORT = 0 ] || ! cmp -s "$WORK/shot-1" "$WORK/shot-2"; ok $? "with something that turns in it"
+xdotool key space; xdotool key Return; sleep 0.5; [ "$(grep -c . "$CALLS")" = 1 ]; ok $? "that can't be asked twice"
+touch "$WORK/broken"; rm "$WORK/slow"; sleep 1
+kill -0 $button && asks; ok $? "when it fails the window is still there"
+colours 1; sleep 0.25; colours 2; [ $IMPORT = 0 ] || cmp -s "$WORK/shot-1" "$WORK/shot-2"; ok $? "at rest"
+xdotool key Return; leaves; ok $? "and Enter closes it"
+# closed while it goes on
+: >"$CALLS"; touch "$WORK/slow"; lumen-power --do reboot 2>>"$WORK/err" & button=$!
+until_ grep -q 'systemctl reboot' "$CALLS"; ok $? "--do does it without asking"
+until_ asks; sleep 0.5; xdotool search --onlyvisible --name '^Power$|^Energía$' windowfocus --sync; xdotool key Escape
+until_ gone; ok $? "the window can be closed meanwhile"
+rm "$WORK/slow"; until_ asks; ok $? "but comes back to say that it failed"
+kill $button; wait $button 2>/dev/null; rm "$WORK/broken"
+: >"$CALLS"; lumen-power --do logout 2>>"$WORK/err" & button=$!
+until_ grep -q 'lumen-wm --exit' "$CALLS"; ok $? "--do logout ends the session"
+kill $button; wait $button 2>/dev/null
+lumen-power --do nothing 2>/dev/null; [ $? = 2 ]; ok $? "--do knows nothing else"
+# asleep, until logind says that it is back
+: >"$CALLS"; touch "$WORK/slow"; lumen-power --do suspend 2>>"$WORK/err" & button=$!
+until_ grep -q 'systemctl suspend' "$CALLS"; until_ asks
+sleeping true; rm "$WORK/slow"; sleep 3; asks; ok $? "the window stays while the computer goes to sleep"
+sleeping false; leaves; ok $? "and closes when it is back"
 : >"$CALLS"; settings 0 0 0 0 0; lumen-power --button; sleep 0.5; ! grep -q . "$CALLS"; ok $? "and 0 does nothing"
 # the screen is locked before the computer sleeps, whoever asked for it
 until_ counts 'inhibit sleep delay' 1; ok $? "it asks logind to wait before sleeping"
