@@ -7,7 +7,10 @@
 set -u
 PREFIX=${1:-/usr/local}
 if [ ! -x "$PREFIX/libexec/lumen-idle" ]; then echo "1..0 # SKIP built without Wayland"; exit 0; fi
-if [ ! -x "$PREFIX/bin/lumen-wm" ]; then echo "1..0 # SKIP lumen-wm is not installed"; exit 0; fi
+# an older lumen-wm, or one built without Wayland, is no compositor for this
+if ! ldd "$PREFIX/bin/lumen-wm" 2>/dev/null | grep -q 'libwlroots-0\.18'; then
+    echo "1..0 # SKIP no lumen-wm with Wayland on wlroots 0.18"; exit 0
+fi
 if [ -z "${POWER_TEST_BUS:-}" ]; then POWER_TEST_BUS=1 exec dbus-run-session -- "$0" "$@"; fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d) || exit 1
