@@ -201,7 +201,8 @@ sleeping true; rm "$WORK/slow"; sleep 3; asks; ok $? "the window stays while the
 sleeping false; leaves; ok $? "and closes when it is back"
 : >"$CALLS"; settings 0 0 0 0 0; lumen-power --button; sleep 0.5; ! grep -q . "$CALLS"; ok $? "and 0 does nothing"
 # the screen is locked before the computer sleeps, whoever asked for it
-until_ counts 'inhibit sleep delay' 1; ok $? "it asks logind to wait before sleeping"
+# once, or again if the suspension above outlasted the wait and it has resumed
+until_ grep -q '^inhibit sleep delay' "$SLEEPLOG"; ok $? "it asks logind to wait before sleeping"
 : >"$SLEEPLOG"
 sleeping true
 until_ grep -q '^dm-tool lock' "$SLEEPLOG"; ok $? "and locks the screen when logind is about to sleep"
